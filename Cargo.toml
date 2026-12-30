@@ -1,0 +1,48 @@
+[package]
+name = "aileron"
+version = "1.1.0"
+edition = "2024"
+description = "A lean control app for Gigabyte Aero laptops"
+license = "Unlicense"
+publish = false
+
+[dependencies]
+ab_glyph_rasterizer = "0.1"
+egui = { version = "0.38", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde = { version = "1", features = ["derive"] }
+skrifa = "0.49"
+toml = "1"
+
+# Only for trying the window out on other systems.
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["glow", "x11"] }
+
+[target.'cfg(windows)'.dependencies]
+egui-winit = { version = "0.38", default-features = false }
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+windows = { version = "0.101", features = [
+    "Devices_Radios", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_Devices_Display", "Win32_Foundation", "Win32_Security", "Win32_System_Com", "Win32_System_Com_StructuredStorage",
+    "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Power", "Win32_System_Registry", "Win32_System_Rpc", "Win32_System_Shutdown",
+    "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_Variant", "Win32_System_Wmi",
+    "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dwm", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_UI_HiDpi", "Win32_UI_Input", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Fast where the window is drawn, small everywhere else.
+[profile.release.package."*"]
+opt-level = "s"
+[profile.release.package]
+egui = { opt-level = 2 }
+emath = { opt-level = 2 }
+epaint = { opt-level = 2 }
