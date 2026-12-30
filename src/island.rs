@@ -357,6 +357,12 @@ const CORNER: f32 = 19.0;
 const SMALL: f32 = 66.0;
 const WIDE: f32 = 188.0;
 
+/// How many pixels one point takes on a screen. That is what Windows' display settings say (`dpi`), but never so little
+/// that the island is lost on it, like on a 4K screen without scaling.
+pub fn scale(width: i32, height: i32, dpi: u32) -> f32 {
+    (dpi as f32 / 96.0).max(width.min(height) as f32 / 1440.0)
+}
+
 /// `scale` is how many pixels one point takes on this screen.
 pub fn draw(say: &Say, scale: f32) -> Picture {
     let (plain, bold) = (Font::regular(), Font::bold());
@@ -437,6 +443,17 @@ mod tests {
 
     fn alpha(p: &Picture, x: usize, y: usize) -> u8 {
         p.pixels[(y * p.width + x) * 4 + 3]
+    }
+
+    #[test]
+    fn follows_the_screen_it_is_on() {
+        // The laptop's own screen, a 4K monitor with and without scaling, and an ordinary one.
+        assert_eq!(scale(3840, 2400, 240), 2.5);
+        assert_eq!(scale(3840, 2160, 144), 1.5);
+        assert_eq!(scale(3840, 2160, 96), 1.5);
+        assert_eq!(scale(2160, 3840, 96), 1.5);
+        assert_eq!(scale(1920, 1080, 96), 1.0);
+        assert_eq!(scale(1920, 1200, 120), 1.25);
     }
 
     #[test]

@@ -36,7 +36,7 @@ use windows::{
             Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW},
             Threading::{CreateMutexW, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW},
         },
-        UI::{HiDpi::GetDpiForSystem, Shell::*, WindowsAndMessaging::*},
+        UI::{HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI}, Shell::*, WindowsAndMessaging::*},
     },
     core::{GUID, HSTRING, PCWSTR, PWSTR, w},
 };
@@ -56,6 +56,7 @@ const CLOSED: u32 = WM_APP + 6;
 const LISTEN_AGAIN: u32 = WM_APP + 7;
 const TRY_AGAIN: u32 = WM_APP + 8;
 const SLIDE: u32 = WM_APP + 9;
+const REFIT: u32 = WM_APP + 10;
 
 const HIDE_TIMER: usize = 1;
 const OFF_TIMER: usize = 2;
@@ -95,8 +96,8 @@ enum Job {
     CheckVolume,
 }
 
-/// The next notification, already drawn, and how long it stays in milliseconds.
-static NEXT: Mutex<Option<(Picture, u32)>> = Mutex::new(None);
+/// The next notification, already drawn.
+static NEXT: Mutex<Option<Drawn>> = Mutex::new(None);
 static JOBS: OnceLock<Sender<Job>> = OnceLock::new();
 /// Which GPU drives the screen, once the laptop said so.
 static GPU: Mutex<Option<Mux>> = Mutex::new(None);
@@ -256,7 +257,7 @@ pub fn run(open: bool) {
         if open {
             job(Job::Open);
         }
-        log::write("ready");
+        log::write(format!("ready on a {}", Screen::now()));
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).0 > 0 {
             DispatchMessageW(&m);
@@ -299,7 +300,8 @@ enum Face {
 /// The icon as the taskbar has it. Talking to the taskbar can take a while, so this is the worker's, and only for real changes.
 struct Icon {
     hwnd: HWND,
-    shown: Option<(String, Face)>,
+    /// The text, the picture and its size.
+    shown: Option<(String, Face, i32)>,
     temp: Option<u16>,
 }
 
@@ -307,21 +309,22 @@ impl Icon {
     fn update(&mut self, cfg: &Config) {
         let name = cfg.mode(cfg.active).map_or("", |m| &m.name);
         let temp = self.temp.filter(|_| cfg.settings.temp_in_tray).map(|c| if cfg.settings.fahrenheit { c * 9 / 5 + 32 } else { c });
+        let size = icon_size();
         let new = match temp {
-            Some(t) => (format!("Aileron: {name}, CPU {t}°"), Face::Number(t, cfg.settings.accent)),
-            None => (format!("Aileron: {name}"), Face::Logo { tile: light_taskbar() }),
+            Some(t) => (format!("Aileron: {name}, CPU {t}°"), Face::Number(t, cfg.settings.accent), size),
+            None => (format!("Aileron: {name}"), Face::Logo { tile: light_taskbar() }, size),
         };
         if self.shown.as_ref() == Some(&new) {
             return;
         }
         let mut data = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: 1, uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP, uCallbackMessage: ICON, szTip: note(&new.0), ..Default::default() };
-        let same = self.shown.as_ref().is_some_and(|s| s.1 == new.1);
+        let same = self.shown.as_ref().is_some_and(|s| (s.1, s.2) == (new.1, new.2));
         if same {
             data.uFlags = NIF_TIP;
         } else {
             let face = match new.1 {
-                Face::Logo { tile } => win::icon(icon_size(), if tile { win::ON_BLACK } else { win::BARE }),
-                Face::Number(t, accent) => number(t, accent),
+                Face::Logo { tile } => win::icon(size, if tile { win::ON_BLACK } else { win::BARE }),
+                Face::Number(t, accent) => number(t, accent, size),
             };
             data.hIcon = face.inspect_err(|e| log::write(format!("no icon: {e:?}"))).unwrap_or_default();
         }
@@ -346,12 +349,11 @@ fn light_taskbar() -> bool {
 }
 
 fn icon_size() -> i32 {
-    unsafe { GetSystemMetrics(SM_CXSMICON) }.clamp(16, 64)
+    unsafe { GetSystemMetricsForDpi(SM_CXSMICON, Screen::now().dpi) }.clamp(16, 64)
 }
 
 /// The temperature as an icon in the accent color.
-fn number(n: u16, accent: [u8; 3]) -> windows::core::Result<HICON> {
-    let size = icon_size();
+fn number(n: u16, accent: [u8; 3], size: i32) -> windows::core::Result<HICON> {
     let color: Vec<u8> = digits(n, size)?.into_iter().flat_map(|a| [accent[2], accent[1], accent[0], a]).collect();
     let mask = vec![0u8; (size as usize).div_ceil(16) * 2 * size as usize];
     unsafe { CreateIcon(None, size, size, 1, 32, mask.as_ptr(), color.as_ptr()) }
@@ -467,6 +469,13 @@ unsafe extern "system" fn on_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
             }
             LISTEN_AGAIN => _ = SetTimer(Some(hwnd), VOLUME_TIMER, 80, None),
             SHOW_POPUP => show_popup(hwnd),
+            // The screen has another size or scale now. Handled later, because this can arrive in the middle of moving a pop-out.
+            WM_DISPLAYCHANGE | WM_DPICHANGED => _ = PostMessageW(Some(hwnd), REFIT, WPARAM(0), LPARAM(0)),
+            REFIT => {
+                log::write(format!("now on a {}", Screen::now()));
+                refit();
+                job(Job::Icon(false));
+            }
             SLIDE => slide(),
             // Wait until the key is up again, or letting go would wake the screen.
             SCREEN_OFF => _ = SetTimer(Some(hwnd), if w.0 == 1 { NAP_TIMER } else { OFF_TIMER }, 700, None),
@@ -537,8 +546,50 @@ unsafe extern "system" fn on_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM)
 
 // --- The notification: an island that slides out of the right edge of the screen. ---
 
+/// The main screen, where the taskbar and the pop-outs are. Asked for each time, because it changes with a monitor or
+/// another resolution, while the scale Windows gives the whole program stays what it was at the start.
+#[derive(Clone, Copy, PartialEq)]
+struct Screen {
+    width: i32,
+    height: i32,
+    dpi: u32,
+}
+
+impl Screen {
+    fn now() -> Self {
+        let (mut dpi, mut same) = (0, 0);
+        unsafe {
+            let main = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            _ = GetDpiForMonitor(main, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
+            Self { width: GetSystemMetrics(SM_CXSCREEN), height: GetSystemMetrics(SM_CYSCREEN), dpi: dpi.max(96) }
+        }
+    }
+}
+
+impl std::fmt::Display for Screen {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} x {} screen at {}%", self.width, self.height, self.dpi * 100 / 96)
+    }
+}
+
+/// A notification and its picture for one screen.
+struct Drawn {
+    what: Say,
+    picture: Picture,
+    screen: Screen,
+}
+
+impl Drawn {
+    fn new(what: Say) -> Self {
+        let screen = Screen::now();
+        Self { picture: island::draw(&what, island::scale(screen.width, screen.height, screen.dpi)), what, screen }
+    }
+}
+
 /// A picture that Windows can put on the screen, and where it is on its way.
 struct Shown {
+    what: Say,
+    screen: Screen,
     dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
@@ -583,7 +634,7 @@ impl Drop for Mover {
 }
 
 impl Shown {
-    fn new(p: &Picture) -> Option<Self> {
+    fn new(Drawn { what, picture: p, screen }: Drawn) -> Option<Self> {
         let (width, height) = (p.width as i32, p.height as i32);
         unsafe {
             let dc = CreateCompatibleDC(None);
@@ -596,14 +647,14 @@ impl Shown {
             };
             std::ptr::copy_nonoverlapping(p.pixels.as_ptr(), bits.cast(), p.pixels.len());
             let old = SelectObject(dc, bitmap.into());
-            Some(Self { dc, bitmap, old, width, height, opens: p.opens, since: Instant::now(), leaving: false, out: 0, mover: None })
+            Some(Self { what, screen, dc, bitmap, old, width, height, opens: p.opens, since: Instant::now(), leaving: false, out: 0, mover: None })
         }
     }
     /// Shows the first pixels of each row against the edge, so nothing reaches a second screen.
     fn place(&mut self, popup: HWND, part: f32) {
         self.out = ((self.width as f32 * part) as i32).clamp(1, self.width);
         unsafe {
-            let at = POINT { x: GetSystemMetrics(SM_CXSCREEN) - self.out, y: (GetSystemMetrics(SM_CYSCREEN) - self.height) / 2 };
+            let at = POINT { x: self.screen.width - self.out, y: (self.screen.height - self.height) / 2 };
             let how = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8 };
             _ = UpdateLayeredWindow(popup, None, Some(&at), Some(&SIZE { cx: self.out, cy: self.height }), Some(self.dc), Some(&POINT::default()), COLORREF(0), Some(&how), ULW_ALPHA);
         }
@@ -634,10 +685,14 @@ fn moving() -> bool {
 }
 
 fn show_popup(hwnd: HWND) {
-    let Some((picture, time)) = NEXT.lock().ok().and_then(|mut n| n.take()) else { return };
+    let Some(mut next) = NEXT.lock().ok().and_then(|mut n| n.take()) else { return };
+    if next.screen != Screen::now() {
+        next = Drawn::new(next.what);
+    }
+    let time = next.what.time();
     STATE.with_borrow_mut(|s| {
         let Some(s) = s else { return };
-        let Some(mut new) = Shown::new(&picture) else { return };
+        let Some(mut new) = Shown::new(next) else { return };
         // One that is already out just changes. A leaving one comes back from where it is.
         let part = s.shown.as_ref().map_or(0.0, |o| o.out as f32 / o.width as f32).max(HEAD_START);
         let still = part >= 1.0 || !moving();
@@ -656,6 +711,20 @@ fn show_popup(hwnd: HWND) {
             new.mover.get_or_insert_with(|| Mover::new(hwnd));
         }
         s.shown = Some(new);
+    });
+}
+
+/// Draws a pop-out again if the screen changed under it, like when the new mode switches to a monitor.
+fn refit() {
+    STATE.with_borrow_mut(|s| {
+        let Some(State { popup, shown: Some(old), .. }) = s else { return };
+        if old.screen == Screen::now() {
+            return;
+        }
+        let Some(mut new) = Shown::new(Drawn::new(old.what.clone())) else { return };
+        (new.since, new.leaving, new.mover) = (old.since, old.leaving, old.mover.take());
+        new.place(*popup, old.out as f32 / old.width as f32);
+        *old = new;
     });
 }
 
@@ -709,6 +778,10 @@ unsafe extern "system" fn on_popup(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             if let Some(tray) = tray() {
                 put_away(tray, false);
             }
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            _ = unsafe { PostMessageW(tray(), REFIT, WPARAM(0), LPARAM(0)) };
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
@@ -926,9 +999,9 @@ fn next_fan(cfg: &mut Config, hands: &Hands) -> Say {
 
 /// Draws the next notification. The tray shows it once it is told to.
 fn say(what: &Say) {
-    let picture = island::draw(what, unsafe { GetDpiForSystem() } as f32 / 96.0);
+    let next = Drawn::new(what.clone());
     if let Ok(mut n) = NEXT.lock() {
-        *n = Some((picture, what.time()));
+        *n = Some(next);
     }
 }
 
