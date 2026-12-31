@@ -18,6 +18,7 @@ use std::{
     os::windows::io::AsRawHandle,
     sync::{
         Arc, Mutex,
+        atomic::{AtomicIsize, Ordering::Relaxed},
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -27,7 +28,7 @@ use windows::{
     Devices::Radios::{Radio, RadioAccessStatus, RadioKind, RadioState},
     Win32::{
         Devices::Display::*,
-        Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Dwm::{DWMSBT_TRANSIENTWINDOW, DWMWA_CLOAKED, DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmGetWindowAttribute, DwmSetWindowAttribute},
         Media::Audio::{Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender},
         Security::{AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES},
@@ -572,6 +573,30 @@ pub const ON_BLACK: u16 = 1;
 /// The logo alone, for the notification area.
 pub const BARE: u16 = 2;
 
+/// Keeps Windows from drawing its own minimize, maximize and close buttons. It does that behind every window with a
+/// system menu, also behind one without a frame, and glass lets them show through. The rest of the frame has to stay,
+/// because snapping and the animations need it.
+pub fn hide_buttons(hwnd: HWND) {
+    unsafe {
+        BEFORE.store(GetWindowLongPtrW(hwnd, GWLP_WNDPROC), Relaxed);
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, without_buttons as *const () as isize);
+        SetWindowLongW(hwnd, GWL_STYLE, GetWindowLongW(hwnd, GWL_STYLE));
+        _ = SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+/// What handled the window's messages before.
+static BEFORE: AtomicIsize = AtomicIsize::new(0);
+
+/// The style is set again whenever the window is shown or changes, so the system menu is taken out each time.
+unsafe extern "system" fn without_buttons(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        if msg == WM_STYLECHANGING && w.0 as i32 == GWL_STYLE.0 {
+            (*(l.0 as *mut STYLESTRUCT)).styleNew &= !WS_SYSMENU.0;
+        }
+        CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(BEFORE.load(Relaxed)), hwnd, msg, w, l)
+    }
+}
+
 /// Windows 11's rounded corners, for windows without a frame.
 pub fn round(hwnd: HWND) {
     let how = DWMWCP_ROUND;
@@ -714,6 +739,21 @@ fn letters(number: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_never_gets_to_draw_its_buttons() {
+        unsafe {
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("buttons"), WS_OVERLAPPEDWINDOW, 0, 0, 300, 200, None, None, None, None).unwrap();
+            let style = || GetWindowLongW(hwnd, GWL_STYLE) as u32;
+            let rest = style() & !WS_SYSMENU.0;
+            assert!(style() != rest);
+            hide_buttons(hwnd);
+            assert_eq!(style(), rest, "only the system menu is gone");
+            SetWindowLongW(hwnd, GWL_STYLE, (rest | WS_SYSMENU.0) as i32);
+            assert_eq!(style(), rest, "and it doesn't come back");
+            _ = DestroyWindow(hwnd);
+        }
+    }
 
     #[test]
     fn a_window_knows_when_nobody_can_see_it() {

@@ -32,7 +32,7 @@ pub mod paint;
 pub mod window;
 pub mod wishes;
 
-/// The version as people read it: 1.1 rather than 1.1.0.
+/// The version as people read it: 1.2 rather than 1.2.0.
 pub fn version() -> &'static str {
     let v = env!("CARGO_PKG_VERSION");
     v.strip_suffix(".0").unwrap_or(v)

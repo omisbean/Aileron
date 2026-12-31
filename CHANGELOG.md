@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.0
+
+- Fixed a second, faint set of window buttons at the top right. Windows drew its own behind the glass
+
 ## 1.1.0
 
 The first release.

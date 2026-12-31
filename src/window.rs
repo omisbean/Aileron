@@ -111,6 +111,7 @@ impl Host {
             _ => return Err("it has no handle".into()),
         };
         win::dress_icons(hwnd);
+        win::hide_buttons(hwnd);
         let call = self.call.clone();
         let mut app = App::new(&self.ctx, config::file(), hardware, Box::new(move || _ = call.send_event(Call::News)));
         // Windows draws the blur, so the glass costs the app nothing.
